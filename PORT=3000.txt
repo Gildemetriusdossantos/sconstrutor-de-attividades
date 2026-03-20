@@ -1,0 +1,4 @@
+PORT=3000
+MONGODB_URI=mongodb://localhost:27017/edugame
+JWT_SECRET=sua-chave-secreta
+OPENAI_API_KEY=sua-chave-openai

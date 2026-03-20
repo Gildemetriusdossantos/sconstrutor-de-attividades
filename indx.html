@@ -1,0 +1,694 @@
+const express = require('express');
+const mongoose = require('mongoose');
+const cors = require('cors');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const OpenAI = require('openai');
+const PDFDocument = require('pdfkit');
+const ExcelJS = require('exceljs');
+const app = express();
+
+// Configurações
+app.use(cors());
+app.use(express.json({ limit: '50mb' }));
+require('dotenv').config();
+
+// Conexão MongoDB
+mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/edugame', {
+    useNewUrlParser: true,
+    useUnifiedTopology: true
+});
+
+// Configuração OpenAI
+const openai = new OpenAI({
+    apiKey: process.env.OPENAI_API_KEY
+});
+
+// ==================== MODELOS ====================
+
+const UsuarioSchema = new mongoose.Schema({
+    nome: { type: String, required: true },
+    email: { type: String, required: true, unique: true },
+    senha: { type: String, required: true },
+    escola: String,
+    tipo: { type: String, enum: ['professor', 'coordenador'], default: 'professor' },
+    plano: { type: String, enum: ['gratuito', 'pro', 'escola'], default: 'gratuito' },
+    dataCadastro: { type: Date, default: Date.now },
+    creditosIA: { type: Number, default: 50 },
+    turmas: [{
+        nome: String,
+        ano: String,
+        alunos: [{
+            nome: String,
+            email: String,
+            matricula: String
+        }]
+    }]
+});
+
+const JogoSchema = new mongoose.Schema({
+    titulo: { type: String, required: true },
+    descricao: String,
+    tipo: { 
+        type: String, 
+        enum: ['quiz', 'cruzadinha', 'caca-palavras', 'memoria', 'correspondencia', 'escape'],
+        required: true 
+    },
+    conteudoBase: String,
+    questoes: [{
+        pergunta: String,
+        opcoes: [String],
+        respostaCorreta: String,
+        explicacao: String,
+        dificuldade: { type: String, enum: ['facil', 'medio', 'dificil'] },
+        imagem: String,
+        audio: String,
+        video: String
+    }],
+    configuracao: {
+        tema: String,
+        cores: {
+            primaria: String,
+            secundaria: String,
+            fundo: String
+        },
+        tempoLimite: Number,
+        tentativas: Number,
+        pontuacao: Number
+    },
+    idProfessor: { type: mongoose.Schema.Types.ObjectId, ref: 'Usuario' },
+    dataCriacao: { type: Date, default: Date.now },
+    compartilhado: { type: Boolean, default: false },
+    visualizacoes: { type: Number, default: 0 },
+    downloads: { type: Number, default: 0 }
+});
+
+const AtividadeSchema = new mongoose.Schema({
+    titulo: { type: String, required: true },
+    tipo: { type: String, enum: ['avaliacao', 'exercicio', 'trabalho'] },
+    formato: { 
+        type: String, 
+        enum: ['multiplaEscolha', 'vf', 'dissertativa', 'lacuna', 'completar'],
+        required: true 
+    },
+    questoes: [{
+        pergunta: String,
+        opcoes: [String],
+        respostaCorreta: String,
+        valor: Number,
+        explicacao: String
+    }],
+    idProfessor: { type: mongoose.Schema.Types.ObjectId, ref: 'Usuario' },
+    idTurma: { type: mongoose.Schema.Types.ObjectId, ref: 'Turma' },
+    dataAplicacao: Date,
+    dataEntrega: Date,
+    dataCriacao: { type: Date, default: Date.now }
+});
+
+const DesempenhoSchema = new mongoose.Schema({
+    idAluno: { type: mongoose.Schema.Types.ObjectId, ref: 'Aluno' },
+    idAtividade: { type: mongoose.Schema.Types.ObjectId, ref: 'Atividade' },
+    idJogo: { type: mongoose.Schema.Types.ObjectId, ref: 'Jogo' },
+    respostas: [{
+        questaoIndex: Number,
+        respostaAluno: String,
+        correta: Boolean,
+        tempoGasto: Number,
+        feedback: String
+    }],
+    nota: Number,
+    percentualAcertos: Number,
+    data: { type: Date, default: Date.now },
+    feedbackGeral: String,
+    tempoTotal: Number
+});
+
+const Usuario = mongoose.model('Usuario', UsuarioSchema);
+const Jogo = mongoose.model('Jogo', JogoSchema);
+const Atividade = mongoose.model('Atividade', AtividadeSchema);
+const Desempenho = mongoose.model('Desempenho', DesempenhoSchema);
+
+// ==================== MIDDLEWARES ====================
+
+const autenticarToken = (req, res, next) => {
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1];
+
+    if (!token) return res.status(401).json({ erro: 'Token não fornecido' });
+
+    jwt.verify(token, process.env.JWT_SECRET || 'secret', (err, user) => {
+        if (err) return res.status(403).json({ erro: 'Token inválido' });
+        req.user = user;
+        next();
+    });
+};
+
+const verificarPlano = (planoMinimo) => {
+    return (req, res, next) => {
+        const planos = ['gratuito', 'pro', 'escola'];
+        const indicePlanoUsuario = planos.indexOf(req.user.plano);
+        const indicePlanoMinimo = planos.indexOf(planoMinimo);
+
+        if (indicePlanoUsuario < indicePlanoMinimo) {
+            return res.status(403).json({ 
+                erro: 'Plano insuficiente. Faça upgrade para acessar este recurso.' 
+            });
+        }
+        next();
+    };
+};
+
+// ==================== ROTAS DE AUTENTICAÇÃO ====================
+
+app.post('/api/auth/registro', async (req, res) => {
+    try {
+        const { nome, email, senha, escola } = req.body;
+
+        const usuarioExistente = await Usuario.findOne({ email });
+        if (usuarioExistente) {
+            return res.status(400).json({ erro: 'Email já cadastrado' });
+        }
+
+        const salt = await bcrypt.genSalt(10);
+        const senhaHash = await bcrypt.hash(senha, salt);
+
+        const usuario = new Usuario({
+            nome,
+            email,
+            senha: senhaHash,
+            escola
+        });
+
+        await usuario.save();
+
+        const token = jwt.sign(
+            { id: usuario._id, email: usuario.email, plano: usuario.plano },
+            process.env.JWT_SECRET || 'secret',
+            { expiresIn: '7d' }
+        );
+
+        res.json({ 
+            token, 
+            usuario: {
+                id: usuario._id,
+                nome: usuario.nome,
+                email: usuario.email,
+                plano: usuario.plano
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro no servidor' });
+    }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+    try {
+        const { email, senha } = req.body;
+
+        const usuario = await Usuario.findOne({ email });
+        if (!usuario) {
+            return res.status(400).json({ erro: 'Usuário não encontrado' });
+        }
+
+        const senhaValida = await bcrypt.compare(senha, usuario.senha);
+        if (!senhaValida) {
+            return res.status(400).json({ erro: 'Senha inválida' });
+        }
+
+        const token = jwt.sign(
+            { id: usuario._id, email: usuario.email, plano: usuario.plano },
+            process.env.JWT_SECRET || 'secret',
+            { expiresIn: '7d' }
+        );
+
+        res.json({ 
+            token, 
+            usuario: {
+                id: usuario._id,
+                nome: usuario.nome,
+                email: usuario.email,
+                plano: usuario.plano,
+                escola: usuario.escola,
+                creditosIA: usuario.creditosIA
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro no servidor' });
+    }
+});
+
+// ==================== ROTAS DE IA ====================
+
+app.post('/api/ia/gerar-perguntas', autenticarToken, async (req, res) => {
+    try {
+        const { tema, nivel, quantidade, tipo, formato } = req.body;
+        const usuario = await Usuario.findById(req.user.id);
+
+        if (usuario.creditosIA <= 0) {
+            return res.status(403).json({ erro: 'Créditos de IA insuficientes' });
+        }
+
+        const prompt = `
+            Gere ${quantidade} perguntas de ${tipo} sobre "${tema}" para alunos de nível ${nivel}.
+            Formato: ${formato === 'multiplaEscolha' ? 'múltipla escolha com 4 opções' : formato}
+            
+            Requisitos:
+            - Linguagem adequada para o nível escolar
+            - Incluir explicação didática para cada resposta
+            - Variar dificuldade entre as questões
+            - Para múltipla escolha, incluir distratores plausíveis
+            
+            Retorne em formato JSON:
+            {
+                "perguntas": [
+                    {
+                        "texto": "pergunta...",
+                        "opcoes": ["A) ...", "B) ...", "C) ...", "D) ..."],
+                        "respostaCorreta": "A",
+                        "explicacao": "Explicação detalhada...",
+                        "dificuldade": "facil|medio|dificil"
+                    }
+                ]
+            }
+        `;
+
+        const completion = await openai.chat.completions.create({
+            model: "gpt-4",
+            messages: [
+                { role: "system", content: "Você é um assistente especializado em criar conteúdo educacional de alta qualidade." },
+                { role: "user", content: prompt }
+            ],
+            temperature: 0.7,
+            max_tokens: 2000
+        });
+
+        // Consumir créditos
+        usuario.creditosIA -= 1;
+        await usuario.save();
+
+        const perguntas = JSON.parse(completion.choices[0].message.content);
+
+        res.json({
+            sucesso: true,
+            perguntas: perguntas.perguntas,
+            creditosRestantes: usuario.creditosIA
+        });
+
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ erro: 'Erro ao gerar perguntas com IA' });
+    }
+});
+
+app.post('/api/ia/verificar-resposta', autenticarToken, async (req, res) => {
+    try {
+        const { pergunta, respostaAluno, respostaCorreta, tipo } = req.body;
+
+        if (tipo === 'dissertativa') {
+            const prompt = `
+                Avalie a seguinte resposta dissertativa:
+                
+                Pergunta: ${pergunta}
+                Resposta do aluno: ${respostaAluno}
+                
+                Forneça:
+                1. Se a resposta está correta, parcialmente correta ou incorreta
+                2. Feedback construtivo
+                3. Sugestões de melhoria
+                4. Uma nota de 0 a 10
+                
+                Seja encorajador e educativo.
+            `;
+
+            const completion = await openai.chat.completions.create({
+                model: "gpt-4",
+                messages: [
+                    { role: "system", content: "Você é um professor avaliando respostas de alunos." },
+                    { role: "user", content: prompt }
+                ]
+            });
+
+            res.json({
+                feedback: completion.choices[0].message.content
+            });
+        } else {
+            // Para respostas objetivas
+            const correta = respostaAluno.toLowerCase() === respostaCorreta.toLowerCase();
+            
+            let feedback = correta ? 
+                "✅ Parabéns! Resposta correta!" :
+                `❌ Resposta incorreta. A resposta correta é: ${respostaCorreta}`;
+
+            res.json({
+                correta,
+                feedback
+            });
+        }
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro ao verificar resposta' });
+    }
+});
+
+app.post('/api/ia/analisar-desempenho', autenticarToken, async (req, res) => {
+    try {
+        const { idTurma, periodo } = req.body;
+
+        // Buscar desempenho da turma
+        const desempenhos = await Desempenho.find({
+            idTurma,
+            data: { $gte: new Date(periodo.inicio), $lte: new Date(periodo.fim) }
+        }).populate('idAluno').populate('idAtividade');
+
+        if (desempenhos.length === 0) {
+            return res.json({ mensagem: 'Nenhum dado disponível para o período' });
+        }
+
+        // Calcular estatísticas
+        const totalAlunos = new Set(desempenhos.map(d => d.idAluno._id.toString())).size;
+        const medias = {};
+        const dificuldades = {};
+
+        desempenhos.forEach(d => {
+            const atividade = d.idAtividade;
+            if (!medias[atividade.titulo]) {
+                medias[atividade.titulo] = { soma: 0, count: 0 };
+            }
+            medias[atividade.titulo].soma += d.nota || 0;
+            medias[atividade.titulo].count += 1;
+
+            // Identificar questões com mais erros
+            d.respostas.forEach((r, index) => {
+                if (!r.correta) {
+                    const key = `${atividade.titulo}_q${index}`;
+                    dificuldades[key] = (dificuldades[key] || 0) + 1;
+                }
+            });
+        });
+
+        // Gerar insights com IA
+        const prompt = `
+            Analise estes dados de desempenho escolar:
+            
+            Médias por atividade: ${JSON.stringify(medias)}
+            Total de alunos: ${totalAlunos}
+            Questões com mais erros: ${JSON.stringify(dificuldades)}
+            
+            Forneça:
+            1. Resumo do desempenho geral
+            2. Principais pontos fortes
+            3. Áreas que precisam de atenção
+            4. Sugestões de intervenção pedagógica
+            5. Recomendações de atividades específicas
+        `;
+
+        const completion = await openai.chat.completions.create({
+            model: "gpt-4",
+            messages: [
+                { role: "system", content: "Você é um especialista em análise educacional." },
+                { role: "user", content: prompt }
+            ]
+        });
+
+        res.json({
+            estatisticas: {
+                totalAlunos,
+                medias,
+                questoesDificeis: Object.entries(dificuldades)
+                    .sort((a, b) => b[1] - a[1])
+                    .slice(0, 5)
+            },
+            insights: completion.choices[0].message.content,
+            dadosBrutos: desempenhos
+        });
+
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro ao analisar desempenho' });
+    }
+});
+
+// ==================== ROTAS DE JOGOS ====================
+
+app.post('/api/jogos/criar', autenticarToken, async (req, res) => {
+    try {
+        const jogoData = {
+            ...req.body,
+            idProfessor: req.user.id
+        };
+
+        const jogo = new Jogo(jogoData);
+        await jogo.save();
+
+        res.json({
+            sucesso: true,
+            mensagem: 'Jogo criado com sucesso!',
+            jogo
+        });
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro ao criar jogo' });
+    }
+});
+
+app.get('/api/jogos/meus', autenticarToken, async (req, res) => {
+    try {
+        const jogos = await Jogo.find({ idProfessor: req.user.id })
+            .sort({ dataCriacao: -1 });
+
+        res.json(jogos);
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro ao buscar jogos' });
+    }
+});
+
+app.get('/api/jogos/compartilhados', autenticarToken, async (req, res) => {
+    try {
+        const jogos = await Jogo.find({ compartilhado: true })
+            .populate('idProfessor', 'nome escola')
+            .sort({ downloads: -1 })
+            .limit(50);
+
+        res.json(jogos);
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro ao buscar jogos compartilhados' });
+    }
+});
+
+app.post('/api/jogos/:id/compartilhar', autenticarToken, async (req, res) => {
+    try {
+        const jogo = await Jogo.findById(req.params.id);
+
+        if (!jogo) {
+            return res.status(404).json({ erro: 'Jogo não encontrado' });
+        }
+
+        if (jogo.idProfessor.toString() !== req.user.id) {
+            return res.status(403).json({ erro: 'Você não tem permissão' });
+        }
+
+        jogo.compartilhado = !jogo.compartilhado;
+        await jogo.save();
+
+        res.json({
+            sucesso: true,
+            compartilhado: jogo.compartilhado
+        });
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro ao compartilhar jogo' });
+    }
+});
+
+// ==================== ROTAS DE ATIVIDADES ====================
+
+app.post('/api/atividades/criar', autenticarToken, async (req, res) => {
+    try {
+        const atividadeData = {
+            ...req.body,
+            idProfessor: req.user.id
+        };
+
+        const atividade = new Atividade(atividadeData);
+        await atividade.save();
+
+        res.json({
+            sucesso: true,
+            mensagem: 'Atividade criada com sucesso!',
+            atividade
+        });
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro ao criar atividade' });
+    }
+});
+
+app.get('/api/atividades/turma/:idTurma', autenticarToken, async (req, res) => {
+    try {
+        const atividades = await Atividade.find({ 
+            idTurma: req.params.idTurma 
+        }).sort({ dataAplicacao: -1 });
+
+        res.json(atividades);
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro ao buscar atividades' });
+    }
+});
+
+// ==================== EXPORTAÇÃO ====================
+
+app.post('/api/exportar/pdf', autenticarToken, async (req, res) => {
+    try {
+        const { tipo, dados } = req.body;
+        const doc = new PDFDocument();
+        
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename=${tipo}_${Date.now()}.pdf`);
+
+        doc.pipe(res);
+
+        // Cabeçalho
+        doc.fontSize(20).text('EduGame Maker', { align: 'center' });
+        doc.fontSize(16).text(dados.titulo || 'Atividade Educacional', { align: 'center' });
+        doc.moveDown();
+
+        if (tipo === 'atividade') {
+            // Gerar PDF da atividade
+            dados.questoes.forEach((q, index) => {
+                doc.fontSize(12).text(`${index + 1}. ${q.pergunta}`);
+                
+                if (q.opcoes) {
+                    q.opcoes.forEach(opcao => {
+                        doc.text(`   ${opcao}`);
+                    });
+                }
+                
+                doc.moveDown();
+            });
+        } else if (tipo === 'jogo') {
+            // Gerar PDF do jogo
+            doc.fontSize(14).text(`Tipo: ${dados.tipo}`);
+            doc.text(`Descrição: ${dados.descricao}`);
+            doc.moveDown();
+
+            if (dados.tipo === 'caca-palavras') {
+                // Gerar grade do caça-palavras
+                const grade = gerarCacaPalavras(dados.palavras);
+                grade.forEach(linha => {
+                    doc.text(linha.join(' '));
+                });
+            }
+        }
+
+        doc.end();
+
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro ao gerar PDF' });
+    }
+});
+
+app.post('/api/exportar/excel', autenticarToken, async (req, res) => {
+    try {
+        const { dados } = req.body;
+        const workbook = new ExcelJS.Workbook();
+        const worksheet = workbook.addWorksheet('Desempenho');
+
+        // Cabeçalhos
+        worksheet.columns = [
+            { header: 'Aluno', key: 'aluno', width: 30 },
+            { header: 'Atividade', key: 'atividade', width: 30 },
+            { header: 'Nota', key: 'nota', width: 15 },
+            { header: 'Data', key: 'data', width: 20 }
+        ];
+
+        // Dados
+        dados.forEach(item => {
+            worksheet.addRow({
+                aluno: item.aluno,
+                atividade: item.atividade,
+                nota: item.nota,
+                data: new Date(item.data).toLocaleDateString()
+            });
+        });
+
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', `attachment; filename=desempenho_${Date.now()}.xlsx`);
+
+        await workbook.xlsx.write(res);
+        res.end();
+
+    } catch (error) {
+        res.status(500).json({ erro: 'Erro ao gerar Excel' });
+    }
+});
+
+// ==================== FUNÇÕES AUXILIARES ====================
+
+function gerarCacaPalavras(palavras) {
+    const tamanho = 15;
+    const grade = Array(tamanho).fill().map(() => Array(tamanho).fill('_'));
+
+    palavras.forEach(palavra => {
+        let colocada = false;
+        let tentativas = 0;
+
+        while (!colocada && tentativas < 100) {
+            const direcao = Math.floor(Math.random() * 3); // 0: horizontal, 1: vertical, 2: diagonal
+            const linha = Math.floor(Math.random() * tamanho);
+            const coluna = Math.floor(Math.random() * tamanho);
+
+            if (podeColocar(grade, palavra, linha, coluna, direcao)) {
+                colocarPalavra(grade, palavra, linha, coluna, direcao);
+                colocada = true;
+            }
+            tentativas++;
+        }
+    });
+
+    // Preencher espaços vazios com letras aleatórias
+    for (let i = 0; i < tamanho; i++) {
+        for (let j = 0; j < tamanho; j++) {
+            if (grade[i][j] === '_') {
+                grade[i][j] = String.fromCharCode(65 + Math.floor(Math.random() * 26));
+            }
+        }
+    }
+
+    return grade;
+}
+
+function podeColocar(grade, palavra, linha, coluna, direcao) {
+    const tamanho = grade.length;
+
+    for (let i = 0; i < palavra.length; i++) {
+        let l = linha, c = coluna;
+
+        if (direcao === 0) c = coluna + i;
+        else if (direcao === 1) l = linha + i;
+        else {
+            l = linha + i;
+            c = coluna + i;
+        }
+
+        if (l >= tamanho || c >= tamanho) return false;
+        if (grade[l][c] !== '_' && grade[l][c] !== palavra[i]) return false;
+    }
+
+    return true;
+}
+
+function colocarPalavra(grade, palavra, linha, coluna, direcao) {
+    for (let i = 0; i < palavra.length; i++) {
+        let l = linha, c = coluna;
+
+        if (direcao === 0) c = coluna + i;
+        else if (direcao === 1) l = linha + i;
+        else {
+            l = linha + i;
+            c = coluna + i;
+        }
+
+        grade[l][c] = palavra[i];
+    }
+}
+
+// Iniciar servidor
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+    console.log(`Servidor rodando na porta ${PORT}`);
+});

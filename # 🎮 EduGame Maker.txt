@@ -1,0 +1,48 @@
+# 🎮 EduGame Maker
+
+**Cria jogos educativos, avaliações e atividades para imprimir em minutos!**
+
+EduGame Maker é uma plataforma completa que permite aos professores criar conteúdos educacionais personalizados e divertidos utilizando ferramentas de IA avançadas.
+
+## ✨ Funcionalidades
+
+- 🎯 **Criação de Jogos Educativos**: Quiz, cruzadinhas, caça-palavras, jogo da memória e mais
+- 🤖 **Gerador de Perguntas com IA**: Cria perguntas personalizadas baseadas no conteúdo
+- 📊 **Análise de Desempenho**: Relatórios detalhados com insights da IA
+- 📝 **Avaliações e Atividades**: Múltiplos formatos (múltipla escolha, V/F, dissertativa)
+- 🎨 **Personalização**: Temas, cores, imagens, vídeos e áudios
+- 📤 **Compartilhamento**: Compartilhe com outros professores
+- 📥 **Exportação**: PDF, Excel e outros formatos
+
+## 🚀 Tecnologias
+
+### Backend
+- Node.js + Express
+- MongoDB com Mongoose
+- JWT para autenticação
+- OpenAI API para geração de conteúdo
+- PDFKit e ExcelJS para exportação
+
+### Mobile
+- React Native com Expo
+- React Navigation
+- React Native Paper
+- AsyncStorage
+- Axios
+
+## 📦 Instalação
+
+### Pré-requisitos
+- Node.js 18+
+- MongoDB
+- Expo CLI
+- Chave da OpenAI API
+
+### Backend
+
+```bash
+cd backend
+npm install
+cp .env.example .env
+# Configure suas variáveis no .env
+npm start
